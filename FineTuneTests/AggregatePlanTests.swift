@@ -18,6 +18,33 @@
 import Testing
 @testable import FineTune
 
+@Suite("Multi-Output Device timing")
+struct MultiOutputTimingTests {
+    @Test("Changing an output delay preserves the clock, member order and drift correction")
+    func updateDelay() throws {
+        let composition: [String: Any] = [
+            "stacked": true,
+            "master": "sub",
+            "subdevices": [
+                ["uid": "speakers", "name": "Speakers", "drift": true, "drift quality": 127, "latency-out": 0],
+                ["uid": "sub", "name": "Subwoofer", "drift": false, "latency-out": 240]
+            ]
+        ]
+        let initial = try #require(MultiOutputTiming(composition: composition))
+        #expect(initial.replacingDelays(["absent": 480]) == nil)
+        #expect(initial.replacingDelays(["speakers": -.infinity]) == nil)
+        let updated = try #require(initial.replacingDelays(["speakers": 480]))
+        let timing = try #require(MultiOutputTiming(composition: updated))
+        #expect(timing.mainUID == "sub")
+        #expect(timing.members.map(\.id) == ["speakers", "sub"])
+        #expect(timing.members.map(\.delayFrames) == [480, 240])
+        let properties = timing.outputProperties(for: "speakers")
+        #expect(properties["drift"] as? Bool == true)
+        #expect(properties["drift quality"] as? Int == 127)
+        #expect(properties["latency-out"] as? Double == 480)
+    }
+}
+
 @Suite("ProcessTapController — Aggregate Planning")
 struct AggregatePlanTests {
 

@@ -13,6 +13,7 @@ private struct AppFingerprint: Hashable {
 @MainActor
 final class AudioProcessMonitor: AudioProcessMonitoring {
     private(set) var activeApps: [AudioApp] = []
+    private(set) var registeredAudioApps: [AudioApp] = []
     var onAppsChanged: (([AudioApp]) -> Void)?
 
     private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "FineTune", category: "AudioProcessMonitor")
@@ -212,10 +213,11 @@ final class AudioProcessMonitor: AudioProcessMonitoring {
             let myPID = ProcessInfo.processInfo.processIdentifier
 
             var appsByPID: [pid_t: AudioApp] = [:]
+            var runningAudioPIDs: Set<pid_t> = []
 
             for objectID in processIDs {
                 guard let pid = try? objectID.readProcessPID(), pid != myPID else { continue }
-                guard objectID.readProcessIsRunning() else { continue }
+                let isRunning = objectID.readProcessIsRunning()
 
                 // Try to find the parent app (for helper processes like Safari Graphics and Media)
                 let directApp = runningAppsByPID[pid]
@@ -223,6 +225,7 @@ final class AudioProcessMonitor: AudioProcessMonitoring {
                 // Check if it's a real app bundle (.app), not an XPC service (.xpc)
                 let isRealApp = directApp?.bundleURL?.pathExtension == "app"
                 let resolvedApp = isRealApp ? directApp : findResponsibleApp(for: pid, in: runningAppsByPID)
+                guard isRunning || resolvedApp != nil else { continue }
                 let parentPID = resolvedApp?.processIdentifier ?? pid
                 let isHelper = parentPID != pid
 
@@ -237,6 +240,7 @@ final class AudioProcessMonitor: AudioProcessMonitoring {
 
                 // Skip system daemons (siri, coreaudio, etc.) - they shouldn't appear in the apps list
                 if isSystemDaemon(bundleID: bundleID, name: name) { continue }
+                if isRunning { runningAudioPIDs.insert(parentPID) }
 
                 // Merge helper process objectIDs into parent app entry
                 if let existing = appsByPID[parentPID] {
@@ -268,14 +272,17 @@ final class AudioProcessMonitor: AudioProcessMonitoring {
             // Update per-process listeners
             updateProcessListeners(for: processIDs)
 
-            let sorted = appsByPID.values.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+            let registered = appsByPID.values.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+            let active = registered.filter { runningAudioPIDs.contains($0.id) }
 
             // Only fire callback if the app list actually changed (avoids churn from periodic refresh)
-            let oldSet = Set(activeApps.map { AppFingerprint(pid: $0.id, objectIDs: $0.processObjectIDs) })
-            let newSet = Set(sorted.map { AppFingerprint(pid: $0.id, objectIDs: $0.processObjectIDs) })
-
-            activeApps = sorted
-            if oldSet != newSet {
+            let activeChanged = Set(activeApps.map(\.id)) != runningAudioPIDs
+            let registrationChanged =
+                Set(registeredAudioApps.map { AppFingerprint(pid: $0.id, objectIDs: $0.processObjectIDs) }) !=
+                Set(registered.map { AppFingerprint(pid: $0.id, objectIDs: $0.processObjectIDs) })
+            registeredAudioApps = registered
+            activeApps = active
+            if activeChanged || registrationChanged {
                 onAppsChanged?(activeApps)
             }
 

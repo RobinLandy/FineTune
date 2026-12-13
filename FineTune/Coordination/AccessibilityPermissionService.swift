@@ -1,14 +1,13 @@
-// FineTune/Audio/Keys/AccessibilityPermissionService.swift
+// FineTune/Coordination/AccessibilityPermissionService.swift
 import AppKit
 import ApplicationServices
 import os
 
 @MainActor
 protocol AccessibilityTrustProviding: AnyObject {
-    /// Authoritative, non-cached read.
-    var isTrusted: Bool { get }
-    /// Syncs cached state against the authoritative read.
-    func refresh()
+    /// Read current trust without prompting. Keep Settings in sync without
+    /// recursively notifying the monitor that's already handling the change.
+    func checkTrust() -> Bool
 }
 
 /// Tracks AX trust via `AXIsProcessTrusted()` plus the
@@ -18,35 +17,36 @@ protocol AccessibilityTrustProviding: AnyObject {
 final class AccessibilityPermissionService: AccessibilityTrustProviding {
     private(set) var isTrustedCached: Bool
 
-    /// Invoked on the main actor whenever `isTrustedCached` flips. Global path —
+    /// Invoked when an external refresh detects a change. Global path —
     /// `.onChange` in a view is insufficient because the popup may not be mounted.
     var onTrustChanged: ((Bool) -> Void)?
 
     private var trustObserver: NSObjectProtocol?
+    private var activationObserver: NSObjectProtocol?
     private var debounceTask: Task<Void, Never>?
 
     private let logger = Logger(subsystem: "com.finetuneapp.FineTune", category: "AccessibilityPermissionService")
 
-    var refreshDidFinish: (() -> Void)?
+    private let readTrust: () -> Bool
 
-    init() {
-        self.isTrustedCached = AXIsProcessTrusted()
+    init(readTrust: @escaping () -> Bool = { AXIsProcessTrusted() }) {
+        self.readTrust = readTrust
+        self.isTrustedCached = readTrust()
     }
 
-    var isTrusted: Bool {
-        AXIsProcessTrusted()
+    func checkTrust() -> Bool {
+        let current = readTrust()
+        if current != isTrustedCached {
+            isTrustedCached = current
+            logger.info("Accessibility trust changed: \(current ? "granted" : "unavailable", privacy: .public)")
+        }
+        return current
     }
 
     func refresh() {
-        let current = AXIsProcessTrusted()
-        guard current != isTrustedCached else {
-            refreshDidFinish?()
-            return
-        }
-        isTrustedCached = current
-        logger.info("Accessibility trust refreshed synchronously: \(current ? "granted" : "revoked")")
-        onTrustChanged?(current)
-        refreshDidFinish?()
+        let previous = isTrustedCached
+        let current = checkTrust()
+        if current != previous { onTrustChanged?(current) }
     }
 
     /// Idempotent. Subscribes to `com.apple.accessibility.api`.
@@ -61,6 +61,11 @@ final class AccessibilityPermissionService: AccessibilityTrustProviding {
                 self?.scheduleDebouncedRefresh()
             }
         }
+        activationObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refresh() }
+        }
     }
 
     /// Idempotent.
@@ -70,6 +75,10 @@ final class AccessibilityPermissionService: AccessibilityTrustProviding {
         if let observer = trustObserver {
             DistributedNotificationCenter.default().removeObserver(observer)
             trustObserver = nil
+        }
+        if let observer = activationObserver {
+            NotificationCenter.default.removeObserver(observer)
+            activationObserver = nil
         }
     }
 
@@ -104,7 +113,9 @@ final class AccessibilityPermissionService: AccessibilityTrustProviding {
     /// Registers in the AX list and opens System Settings as a cross-version fallback.
     func requestAccess() {
         let trusted = promptForTrust()
-        if !trusted {
+        if trusted {
+            refresh()
+        } else {
             openSystemSettings()
         }
     }

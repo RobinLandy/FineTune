@@ -35,22 +35,27 @@ final class MediaKeyMonitor {
 
     // MARK: - Tap state
 
-    private var tap: CFMachPort?
-    private var runLoopSource: CFRunLoopSource?
+    private let installTap: @MainActor (UnsafeMutableRawPointer) -> MediaKeyEventTap?
+    private var tap: MediaKeyEventTap?
+    private var tapGeneration: UInt = 0
+    private var isSleeping = false
+    private var isSessionInactive = false
+    private let trustCheckDelays: [Duration]
+    private(set) var pendingTrustCheck: Task<Void, Never>?
 
-    /// Second `.tapDisabledBy*` inside the watchdog window marks the feature offline.
-    private var disableWatchdogTask: Task<Void, Never>?
-    private(set) var watchdogOpen: Bool = false
+    private enum RecoveryAttempt {
+        case none, reenabled, reinstalled
+    }
+    private var recoveryAttempt = RecoveryAttempt.none
+    private var recoveryWindow: Task<Void, Never>?
 
     /// 80 ms floor between DDC-tier repeats — DDC write queues saturate at key-repeat rate.
     var lastDDCRepeatTime: DispatchTime?
 
     private var ghostTapProbeTask: Task<Void, Never>?
 
-    /// CGEventTaps are per-session; wake leaves them enabled-but-inert.
+    /// Replace taps across sleep and session transitions.
     private var workspaceObservers: [NSObjectProtocol] = []
-
-    var onRunLoopSourceRemoved: (() -> Void)?
 
     /// Optional coordinator notified on every volume/mute key event so the menu bar icon
     /// can flash the current device's transport symbol. Wired by FineTuneApp after init.
@@ -66,7 +71,9 @@ final class MediaKeyMonitor {
         accessibility: any AccessibilityTrustProviding,
         hudController: MediaKeyHUDPresenting,
         popupVisibility: PopupVisibilityService,
-        mediaKeyStatus: MediaKeyStatus
+        mediaKeyStatus: MediaKeyStatus,
+        trustCheckDelays: [Duration] = [.seconds(1), .seconds(3), .seconds(10), .seconds(30)],
+        installTap: @escaping @MainActor (UnsafeMutableRawPointer) -> MediaKeyEventTap? = MediaKeyEventTap.install
     ) {
         self.decoder = decoder
         self.audioEngine = audioEngine
@@ -75,75 +82,90 @@ final class MediaKeyMonitor {
         self.hudController = hudController
         self.popupVisibility = popupVisibility
         self.mediaKeyStatus = mediaKeyStatus
+        self.trustCheckDelays = trustCheckDelays
+        self.installTap = installTap
         subscribeToWorkspaceLifecycle()
     }
 
     isolated deinit {
         // C callback holds an unretained pointer to self; runloop source must not outlive us.
-        if let tap = tap {
-            CGEvent.tapEnable(tap: tap, enable: false)
-        }
-        if let source = runLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-        }
+        pendingTrustCheck?.cancel()
+        recoveryWindow?.cancel()
+        ghostTapProbeTask?.cancel()
+        tap?.remove()
         let nc = NSWorkspace.shared.notificationCenter
         for observer in workspaceObservers { nc.removeObserver(observer) }
     }
 
     // MARK: - Lifecycle
 
-    /// Idempotent. No-op unless media keys are enabled and Accessibility is trusted.
-    func start() {
+    private var shouldMonitor: Bool {
+        !isSleeping && !isSessionInactive && settingsManager.appSettings.mediaKeyControlEnabled
+    }
+
+    /// Reconcile against one fresh permission check, including after wake/login.
+    func reconcile() {
+        guard shouldMonitor else {
+            stop()
+            return
+        }
+        guard accessibility.checkTrust() else {
+            waitForTrust()
+            return
+        }
+        pendingTrustCheck?.cancel()
+        pendingTrustCheck = nil
+        installIfNeeded()
+    }
+
+    /// A session transition can precede the final Accessibility decision.
+    /// Check silently for a bounded time in case no change notification arrives.
+    private func waitForTrust() {
+        guard pendingTrustCheck == nil else { return }
+        stop()
+        logger.notice("Media keys waiting for Accessibility access")
+        pendingTrustCheck = Task { @MainActor [weak self, trustCheckDelays] in
+            for delay in trustCheckDelays {
+                try? await Task.sleep(for: delay)
+                guard !Task.isCancelled, let self else { return }
+                guard self.shouldMonitor else {
+                    self.stop()
+                    return
+                }
+                if self.accessibility.checkTrust() {
+                    self.pendingTrustCheck = nil
+                    self.installIfNeeded()
+                    return
+                }
+            }
+            self?.pendingTrustCheck = nil
+            self?.logger.notice("Accessibility still unavailable. Waiting for an access change or session event")
+        }
+    }
+
+    private func installIfNeeded() {
         guard tap == nil else { return }
-        guard settingsManager.appSettings.mediaKeyControlEnabled else {
-            logger.debug("Media key control disabled in settings; tap not installed")
-            return
-        }
-        guard accessibility.isTrusted else {
-            logger.info("Accessibility not trusted; tap not installed")
-            return
-        }
 
-        // NX_SYSDEFINED = 14 (from <IOLLEvent.h>); CGEventType has no Swift case.
-        let mask = CGEventMask(1 << 14)
         let userInfo = Unmanaged.passUnretained(self).toOpaque()
-
-        guard let newTap = CGEvent.tapCreate(
-            tap: .cghidEventTap,
-            place: .headInsertEventTap,
-            options: .defaultTap,
-            eventsOfInterest: mask,
-            callback: mediaKeyTapCallback,
-            userInfo: userInfo
-        ) else {
+        guard let newTap = installTap(userInfo) else {
             logger.error("CGEvent.tapCreate returned nil — media keys will not be intercepted")
             mediaKeyStatus.isOffline = true
             return
         }
 
-        let source = CFMachPortCreateRunLoopSource(nil, newTap, 0)
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        CGEvent.tapEnable(tap: newTap, enable: true)
-
+        tapGeneration &+= 1
         self.tap = newTap
-        self.runLoopSource = source
+        mediaKeyStatus.receivedCommands = 0
+        newTap.setEnabled(true)
         self.mediaKeyStatus.isOffline = false
         logger.info("Media key tap installed")
+        armGhostTapProbe()
     }
 
-    /// Reconciles tap state against settings + Accessibility trust. Idempotent.
-    func reconcile() {
-        if settingsManager.appSettings.mediaKeyControlEnabled && accessibility.isTrusted {
-            // Post-regrant taps can come up inert; arm a probe to surface that to the user.
-            let wasOffline = (tap == nil)
-            start()
-            if wasOffline && tap != nil {
-                armGhostTapProbe()
-            }
-        } else {
-            cancelGhostTapProbe()
-            stop()
-        }
+    /// Explicitly replace a failed tap, including an installed but disabled one.
+    func retry() {
+        stop()
+        reconcile()
     }
 
     // MARK: - Workspace lifecycle (sleep/wake, session)
@@ -157,41 +179,37 @@ final class MediaKeyMonitor {
             }
             workspaceObservers.append(token)
         }
-        add(NSWorkspace.didWakeNotification) { [weak self] in self?.handleWake() }
-        add(NSWorkspace.sessionDidBecomeActiveNotification) { [weak self] in self?.handleWake() }
-        add(NSWorkspace.willSleepNotification) { [weak self] in self?.handleSuspend() }
-        add(NSWorkspace.sessionDidResignActiveNotification) { [weak self] in self?.handleSuspend() }
-    }
-
-    private func handleWake() {
-        guard let tap else {
-            reconcile()
-            return
+        add(NSWorkspace.didWakeNotification) { [weak self] in
+            self?.isSleeping = false
+            self?.reconcile()
         }
-        CGEvent.tapEnable(tap: tap, enable: true)
-        logger.info("Media key tap re-enabled after wake / session activation")
-        armGhostTapProbe()
-    }
-
-    private func handleSuspend() {
-        guard let tap else { return }
-        CGEvent.tapEnable(tap: tap, enable: false)
-        logger.info("Media key tap disabled for sleep / session resign")
+        add(NSWorkspace.sessionDidBecomeActiveNotification) { [weak self] in
+            self?.isSessionInactive = false
+            self?.reconcile()
+        }
+        add(NSWorkspace.willSleepNotification) { [weak self] in
+            self?.isSleeping = true
+            self?.stop()
+        }
+        add(NSWorkspace.sessionDidResignActiveNotification) { [weak self] in
+            self?.isSessionInactive = true
+            self?.stop()
+        }
     }
 
     // MARK: - Ghost-tap probe
 
-    /// Checks `tapIsEnabled` ~1.5s after install; marks offline if the kernel dropped it.
+    /// Check that a newly installed or re-enabled tap stays enabled.
     private func armGhostTapProbe() {
         cancelGhostTapProbe()
         ghostTapProbeTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(1500))
             guard !Task.isCancelled, let self, let tap = self.tap else { return }
-            if !CGEvent.tapIsEnabled(tap: tap) {
-                self.logger.error("Ghost-tap probe: tap reports disabled after regrant/wake — marking offline")
-                self.mediaKeyStatus.isOffline = true
-            }
             self.ghostTapProbeTask = nil
+            if !tap.isEnabled() {
+                self.logger.warning("Media key tap is still disabled after activation")
+                self.handleTapDisabled()
+            }
         }
     }
 
@@ -202,27 +220,60 @@ final class MediaKeyMonitor {
 
     /// Tears down the tap + runloop source. Must be called before dealloc.
     func stop() {
-        disableWatchdogTask?.cancel()
-        disableWatchdogTask = nil
-        watchdogOpen = false
-        cancelGhostTapProbe()
+        pendingTrustCheck?.cancel()
+        pendingTrustCheck = nil
+        recoveryWindow?.cancel()
+        recoveryWindow = nil
+        recoveryAttempt = .none
+        removeTap()
+        mediaKeyStatus.isOffline = false
+    }
 
-        if let tap = tap {
-            CGEvent.tapEnable(tap: tap, enable: false)
-        }
-        if let source = runLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-            onRunLoopSourceRemoved?()
-        }
-        tap = nil
-        runLoopSource = nil
+    private func removeTap() {
+        cancelGhostTapProbe()
+        guard let tap else { return }
+        self.tap = nil
+        tapGeneration &+= 1
+        tap.remove()
         logger.info("Media key tap removed")
     }
 
     // MARK: - Event handling
 
-    /// Applies a decoded `MediaKeyEvent` to the default output device.
+    /// Applies a decoded media key to the selected master or device volume control.
     func handle(_ event: MediaKeyEvent, shiftHeld: Bool = false, optionHeld: Bool = false) {
+        if settingsManager.appSettings.masterVolumeEnabled {
+            if case .muteToggle = event {
+                audioEngine.toggleMasterMute()
+                if !popupVisibility.isVisible {
+                    hudController.show(
+                        sliderFraction: VolumeMapping.gainToSlider(audioEngine.masterVolume),
+                        mute: audioEngine.isMasterMuted,
+                        deviceName: "Master Volume"
+                    )
+                }
+                iconCoordinator?.flashDevice()
+                return
+            }
+            handleCore(
+                event: event,
+                deviceID: .unknown,
+                tier: .software,
+                deviceName: "Master Volume",
+                currentVolume: audioEngine.masterVolume,
+                currentMute: audioEngine.isMasterMuted,
+                setVolume: { _, gain in self.audioEngine.setMasterVolume(gain) },
+                // The master level setter commits gain and mute together for volume steps.
+                setMute: { _, _ in },
+                playFeedback: { gain in
+                    self.feedbackPlayer?.requestFeedback(
+                        gain: gain, shiftHeld: shiftHeld, optionHeld: optionHeld
+                    )
+                }
+            )
+            return
+        }
+
         let volumeMonitor = audioEngine.deviceVolumeMonitor
         let deviceID = volumeMonitor.defaultDeviceID
         guard deviceID.isValid else {
@@ -247,6 +298,32 @@ final class MediaKeyMonitor {
                     optionHeld: optionHeld
                 )
             }
+        )
+    }
+
+    /// The interactive HUD must write to the same control as the media keys.
+    func writeHUDVolume(_ sliderFraction: Double) {
+        if settingsManager.appSettings.masterVolumeEnabled {
+            audioEngine.setMasterVolume(VolumeMapping.sliderToGain(sliderFraction))
+            feedbackPlayer?.requestFeedback(
+                gain: VolumeFeedback.gain(tier: .software, sliderFraction: sliderFraction)
+            )
+            return
+        }
+
+        let volumeMonitor = audioEngine.deviceVolumeMonitor
+        let deviceID = volumeMonitor.defaultDeviceID
+        guard deviceID.isValid else { return }
+        let tier = volumeMonitor.outputVolumeBackend(for: deviceID)
+        let currentMute = volumeMonitor.muteStates[deviceID] ?? false
+        let willBeSilent = sliderFraction <= 0.001
+        if currentMute != willBeSilent {
+            volumeMonitor.setMute(for: deviceID, to: willBeSilent)
+        }
+        let gain = VolumeMapping.systemGain(forSliderFraction: sliderFraction, tier: tier)
+        volumeMonitor.setVolume(for: deviceID, to: gain)
+        feedbackPlayer?.requestFeedback(
+            gain: VolumeFeedback.gain(tier: tier, sliderFraction: sliderFraction)
         )
     }
 
@@ -331,72 +408,112 @@ final class MediaKeyMonitor {
 
     // MARK: - Tap-disabled watchdog
 
-    /// Kernel disabled the tap. One-shot re-enable; second disable inside 5s marks offline.
+    /// Try the existing tap once, then replace it once if it fails again soon.
     func handleTapDisabled() {
-        // Runtime Accessibility revocation — tear down and let the permission card surface.
-        // `isOffline` stays false here; it's reserved for kernel-stall ("Retry") scenarios.
-        if !accessibility.isTrusted {
-            logger.warning("Tap disabled and Accessibility no longer trusted — stopping tap")
-            disableWatchdogTask?.cancel()
-            disableWatchdogTask = nil
-            watchdogOpen = false
+        guard let tap, shouldMonitor else { return }
+        guard accessibility.checkTrust() else {
+            waitForTrust()
+            return
+        }
+
+        switch recoveryAttempt {
+        case .none:
+            recoveryAttempt = .reenabled
+            logger.info("Media key tap disabled — re-enabling")
+            tap.setEnabled(true)
+            armGhostTapProbe()
+        case .reenabled:
+            recoveryAttempt = .reinstalled
+            logger.warning("Media key tap disabled again — installing a fresh tap")
+            removeTap()
+            installIfNeeded()
+        case .reinstalled:
+            logger.error("Replacement media key tap disabled — manual retry required")
             stop()
-            accessibility.refresh()
-            return
-        }
-
-        logger.info("Tap disabled by kernel — attempting re-enable")
-
-        if watchdogOpen {
-            // Second disable inside the 5s window — feature is offline.
-            logger.error("Second tap-disable inside watchdog window; marking media keys offline")
             mediaKeyStatus.isOffline = true
-            disableWatchdogTask?.cancel()
-            disableWatchdogTask = nil
-            watchdogOpen = false
             return
         }
 
-        watchdogOpen = true
-        disableWatchdogTask?.cancel()
-        disableWatchdogTask = Task { @MainActor [weak self] in
+        recoveryWindow?.cancel()
+        recoveryWindow = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(5))
             guard !Task.isCancelled else { return }
-            self?.watchdogOpen = false
-            self?.disableWatchdogTask = nil
-        }
-
-        if let tap = tap {
-            CGEvent.tapEnable(tap: tap, enable: true)
+            self?.recoveryAttempt = .none
+            self?.recoveryWindow = nil
         }
     }
 
     // MARK: - Callback bridge
 
+    fileprivate func scheduleTapRecovery() {
+        let generation = tapGeneration
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.tapGeneration == generation else { return }
+            self.handleTapDisabled()
+        }
+    }
+
     /// Returns `true` if the caller should swallow the event.
-    fileprivate func processSystemDefined(_ cgEvent: CGEvent) -> Bool {
+    func processSystemDefined(_ cgEvent: CGEvent) -> Bool {
         // Pass through if disabled mid-race; never silently eat another app's media keys.
         guard settingsManager.appSettings.mediaKeyControlEnabled else { return false }
         guard let nsEvent = NSEvent(cgEvent: cgEvent) else { return false }
         // Subtype 8 is the media-key channel; aux-button / brightness are pass-through.
         guard nsEvent.subtype.rawValue == 8 else { return false }
         let data1 = nsEvent.data1
-        guard let mediaEvent = decoder.decode(data1: data1) else { return false }
-
-        hudController.swallowObserved()
-        handle(
-            mediaEvent,
-            shiftHeld: cgEvent.flags.contains(.maskShift),
-            optionHeld: cgEvent.flags.contains(.maskAlternate)
-        )
+        guard IOKitMediaKeyDecoder.isVolumeKey(data1: data1) else { return false }
+        if let mediaEvent = decoder.decode(data1: data1) {
+            let generation = tapGeneration
+            let shiftHeld = cgEvent.flags.contains(.maskShift)
+            let optionHeld = cgEvent.flags.contains(.maskAlternate)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.tapGeneration == generation, self.shouldMonitor else { return }
+                self.mediaKeyStatus.receivedCommands &+= 1
+                self.hudController.swallowObserved()
+                self.handle(mediaEvent, shiftHeld: shiftHeld, optionHeld: optionHeld)
+            }
+        }
         return true
+    }
+}
+
+@MainActor
+struct MediaKeyEventTap {
+    let isEnabled: () -> Bool
+    let setEnabled: (Bool) -> Void
+    let remove: () -> Void
+
+    static func install(userInfo: UnsafeMutableRawPointer) -> Self? {
+        // NX_SYSDEFINED = 14 (from <IOLLEvent.h>); CGEventType has no Swift case.
+        guard let port = CGEvent.tapCreate(
+            tap: .cghidEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: CGEventMask(1 << 14),
+            callback: mediaKeyTapCallback,
+            userInfo: userInfo
+        ) else { return nil }
+        guard let source = CFMachPortCreateRunLoopSource(nil, port, 0) else {
+            CFMachPortInvalidate(port)
+            return nil
+        }
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        return Self(
+            isEnabled: { CGEvent.tapIsEnabled(tap: port) },
+            setEnabled: { CGEvent.tapEnable(tap: port, enable: $0) },
+            remove: {
+                CGEvent.tapEnable(tap: port, enable: false)
+                CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+                CFMachPortInvalidate(port)
+            }
+        )
     }
 }
 
 // MARK: - CGEventTap C callback
 
-// Tap installs on `CFRunLoopGetMain()` so this runs on main; `assumeIsolated`
-// preserves ordering against the next event (a Task-hop would reorder).
+// The callback decides whether to consume the event on the tap's main run loop.
+// Volume and HUD work is queued after the callback returns.
 private let mediaKeyTapCallback: CGEventTapCallBack = { _, type, event, userInfo in
     guard let userInfo = userInfo else {
         return Unmanaged.passUnretained(event)
@@ -405,7 +522,7 @@ private let mediaKeyTapCallback: CGEventTapCallBack = { _, type, event, userInfo
 
     if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
         MainActor.assumeIsolated {
-            monitor.handleTapDisabled()
+            monitor.scheduleTapRecovery()
         }
         return nil
     }

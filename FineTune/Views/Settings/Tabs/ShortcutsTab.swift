@@ -22,6 +22,7 @@ struct ShortcutsTab: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .scrollIndicators(.never)
+        .onAppear { accessibility.refresh() }
         .onChange(of: settings.appSettings.mediaKeyControlEnabled) { _, _ in
             mediaKeyMonitor.reconcile()
         }
@@ -61,23 +62,34 @@ struct ShortcutsTab: View {
                     .labelsHidden()
             }
 
-            if !accessibility.isTrustedCached {
+            if settings.appSettings.mediaKeyControlEnabled && !accessibility.isTrustedCached {
                 SettingsRowDivider()
                 AccessibilityPromptStrip(accessibility: accessibility)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
             }
 
-            if mediaKeyStatus.isOffline {
+            if settings.appSettings.mediaKeyControlEnabled && accessibility.isTrustedCached && mediaKeyStatus.isOffline {
                 SettingsRowDivider()
                 MediaKeyOfflineCard {
-                    mediaKeyMonitor.reconcile()
+                    mediaKeyMonitor.retry()
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
             }
 
             if settings.appSettings.mediaKeyControlEnabled && accessibility.isTrustedCached {
+                if !mediaKeyStatus.isOffline {
+                    SettingsRowDivider()
+                    SettingsRow(
+                        "Volume commands received: \(mediaKeyStatus.receivedCommands)",
+                        description: "Press a volume key or turn the knob. If the count stays the same, restart the listener."
+                    ) {
+                        Button("Restart Listener") { mediaKeyMonitor.retry() }
+                            .controlSize(.small)
+                            .accessibilityHint("Reconnects the volume keys and resets the count without restarting FineTune.")
+                    }
+                }
                 SettingsRowDivider()
                 SettingsRow(
                     "HUD Style",

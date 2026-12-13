@@ -1,9 +1,8 @@
 // FineTuneTests/MediaKeyMonitorLifecycleTests.swift
 // Tests for MediaKeyMonitor lifecycle contract (R8):
 //   - stop() removes the runloop source before tap/source refs are nilled.
-//   - onRunLoopSourceRemoved hook fires during stop().
-//   - start() when mediaKeyControlEnabled=false does not install tap.
-//   - start() when accessibility is not trusted does not install tap.
+//   - reconcile() when mediaKeyControlEnabled=false does not install tap.
+//   - reconcile() when accessibility is not trusted does not install tap.
 
 import Testing
 import Foundation
@@ -16,7 +15,9 @@ import CoreGraphics
 struct MediaKeyMonitorLifecycleTests {
 
     private func makeMonitor(
-        mediaKeyControlEnabled: Bool = true
+        mediaKeyControlEnabled: Bool = true,
+        accessibility: MockAccessibilityTrustProviding = MockAccessibilityTrustProviding(),
+        installTap: @escaping @MainActor (UnsafeMutableRawPointer) -> MediaKeyEventTap? = { _ in nil }
     ) -> (MediaKeyMonitor, MediaKeyStatus, SettingsManager, HUDWindowController) {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString)
@@ -45,36 +46,32 @@ struct MediaKeyMonitorLifecycleTests {
             decoder: StubMediaKeyDecoder(),
             audioEngine: engine,
             settingsManager: settings,
-            accessibility: MockAccessibilityTrustProviding(isTrusted: true),
+            accessibility: accessibility,
             hudController: hud,
             popupVisibility: popup,
-            mediaKeyStatus: status
+            mediaKeyStatus: status,
+            trustCheckDelays: [.zero],
+            installTap: installTap
         )
         return (monitor, status, settings, hud)
     }
 
-    @Test("onRunLoopSourceRemoved hook fires when stop() is called after a tap would have been installed")
-    func stopCallsRunLoopSourceRemovedHook() {
-        // We can't install a real tap in unit tests (no Accessibility permission),
-        // but we can verify that stop() itself is safe to call with no tap installed.
-        // If a tap *were* installed, the hook would fire — we test the hook wiring
-        // by verifying stop() does NOT call the hook when no source was registered.
-        let (monitor, _, _, _) = makeMonitor()
-
-        var hookFired = false
-        monitor.onRunLoopSourceRemoved = { hookFired = true }
-
-        // No tap was installed (no Accessibility permission in unit tests).
+    @Test("Stop removes an installed tap exactly once")
+    func stopRemovesTapOnce() {
+        var removeCount = 0
+        let (monitor, _, _, _) = makeMonitor { _ in
+            MediaKeyEventTap(isEnabled: { true }, setEnabled: { _ in }, remove: { removeCount += 1 })
+        }
+        monitor.reconcile()
         monitor.stop()
-
-        // Hook must NOT fire when there was no runloop source to remove.
-        #expect(hookFired == false)
+        monitor.stop()
+        #expect(removeCount == 1)
     }
 
-    @Test("start() with mediaKeyControlEnabled=false does not set isOffline (no tap attempted)")
+    @Test("reconcile() with mediaKeyControlEnabled=false does not set isOffline (no tap attempted)")
     func startDisabledDoesNotGoOffline() {
         let (monitor, status, _, _) = makeMonitor(mediaKeyControlEnabled: false)
-        monitor.start()
+        monitor.reconcile()
         // isOffline is only set by tapCreate failure, not by a guarded early return.
         #expect(status.isOffline == false)
     }
@@ -87,25 +84,33 @@ struct MediaKeyMonitorLifecycleTests {
         // No assertion needed — test passes if no crash / precondition failure.
     }
 
-    @Test("start() is idempotent — calling twice does not install duplicate tap")
+    @Test("reconcile() is idempotent — calling twice does not install duplicate tap")
     func startIdempotent() {
-        // Without Accessibility permission we can't install a real tap, but we can
-        // verify start() guards on tap == nil and does not crash when called twice.
-        let (monitor, _, _, _) = makeMonitor()
-        monitor.start()
-        monitor.start()
-        // Test passes if no crash.
+        var installCount = 0
+        let (monitor, _, _, _) = makeMonitor { _ in
+            installCount += 1
+            return MediaKeyEventTap(isEnabled: { true }, setEnabled: { _ in }, remove: {})
+        }
+        monitor.reconcile()
+        monitor.reconcile()
+        #expect(installCount == 1)
     }
 
-    @Test("watchdogOpen is false after stop() cancels the watchdog task")
-    func stopCancelsWatchdog() {
-        let (monitor, _, _, _) = makeMonitor()
-        // Prime a watchdog without a real tap (handleTapDisabled is safe to call standalone).
-        monitor.handleTapDisabled()
-        #expect(monitor.watchdogOpen == true)
-
-        monitor.stop()
-        #expect(monitor.watchdogOpen == false)
+    @Test("Turning off Media Keys Control blocks a pending install even before the UI reconciles")
+    func disabledWhileWaiting() async throws {
+        let trust = MockAccessibilityTrustProviding(isTrusted: false)
+        var installs = 0
+        let (monitor, _, settings, _) = makeMonitor(accessibility: trust) { _ in
+            installs += 1
+            return nil
+        }
+        monitor.reconcile()
+        let pending = try #require(monitor.pendingTrustCheck)
+        settings.appSettings.mediaKeyControlEnabled = false
+        trust.isTrustedValue = true
+        await pending.value
+        #expect(installs == 0)
+        #expect(monitor.pendingTrustCheck == nil)
     }
 
     // MARK: - Repeat-driven HUD count (AC #7)
