@@ -359,9 +359,10 @@ final class AudioEngine {
             }
         }
 
-        processMonitor.onAppsChanged = { [weak self] apps in
+        processMonitor.onAppsChanged = { [weak self] _ in
             guard let self else { return }
-            for app in apps {
+            // Add registered helper processes to an existing tap even while the app is idle.
+            for app in self.processMonitor.registeredAudioApps {
                 if let tap = self.taps[app.id], tap.app.persistenceIdentifier == app.persistenceIdentifier {
                     tap.includeAudioProcesses(app.processObjectIDs)
                 }
@@ -1650,18 +1651,35 @@ final class AudioEngine {
     func repairMultiOutputConnections() {
         guard settingsManager.appSettings.repairMultiOutputUSBConnections else { return }
         let repaired = MultiOutputUSBRecovery.repairGroups()
-        guard !repaired.isEmpty else { return }
+        rebuildTaps(affectedBy: repaired)
+    }
 
-        let affected = taps.filter { repaired.contains($0.value.tapSourceDeviceUID ?? "") ||
-            $0.value.currentDeviceUIDs.contains(where: repaired.contains) }
+    func setMultiOutputDelays(for device: AudioDevice, framesByUID: [String: Double], sampleRate: Double) -> Bool {
+        guard device.id.isAggregateDevice(),
+              (try? device.id.readDeviceUID()) == device.uid,
+              (try? device.id.readNominalSampleRate()) == sampleRate,
+              let composition = device.id.aggregateComposition(),
+              let timing = MultiOutputTiming(composition: composition),
+              let updated = timing.replacingDelays(framesByUID),
+              device.id.setAggregateComposition(updated) == noErr else { return false }
+        rebuildTaps(affectedBy: [device.uid])
+        return true
+    }
+
+    private func rebuildTaps(affectedBy groupUIDs: Set<String>) {
+        guard !groupUIDs.isEmpty else { return }
+        let affected = taps.filter { groupUIDs.contains($0.value.tapSourceDeviceUID ?? "") ||
+            $0.value.currentDeviceUIDs.contains(where: groupUIDs.contains) }
         guard !affected.isEmpty else { return }
         Task { @MainActor [weak self] in
             for (pid, tap) in affected {
-                guard let self, self.taps[pid] === tap else { continue }
+                guard let self, self.taps[pid] === tap,
+                      groupUIDs.contains(tap.tapSourceDeviceUID ?? "") ||
+                      tap.currentDeviceUIDs.contains(where: groupUIDs.contains) else { continue }
                 do {
                     try await tap.recreateForOutputConfigurationChange()
                 } catch {
-                    self.logger.error("Could not rebuild tap after USB output recovery: \(error.localizedDescription)")
+                    self.logger.error("Could not rebuild tap after multi-output change: \(error.localizedDescription)")
                     if self.taps[pid] === tap { await self.recreateTap(for: pid) }
                 }
             }
@@ -1896,12 +1914,24 @@ final class AudioEngine {
 
     private func cleanupStaleTaps() {
         let activePIDs = Set(apps.map { $0.id })
-        let stalePIDs = Set(taps.keys).subtracting(activePIDs)
+        // A paused client on a software-controlled group would resume at the
+        // unattenuated system level if we removed its tap while it is still registered.
+        let registeredPIDs = processMonitor.registeredAudioApps.compactMap { app -> pid_t? in
+            guard let tap = taps[app.id], tap.app.persistenceIdentifier == app.persistenceIdentifier,
+                  tap.currentDeviceUIDs.count == 1,
+                  let uid = tap.currentDeviceUIDs.first,
+                  let device = deviceMonitor.device(for: uid),
+                  isMultiOutputGroup(device.id),
+                  deviceVolumeMonitor.outputVolumeBackend(for: device.id) == .software else { return nil }
+            return app.id
+        }
+        let retainedPIDs = activePIDs.union(registeredPIDs)
+        let stalePIDs = Set(taps.keys).subtracting(retainedPIDs)
 
         // Cancel cleanup for PIDs that reappeared — but only if bundleID matches.
         // PID reuse by a different app should not rescue the old tap.
 
-        for pid in activePIDs {
+        for pid in retainedPIDs {
             guard let task = pendingCleanup[pid] else { continue }
 
             let reappearedApp = apps.first { $0.id == pid }
@@ -1953,7 +1983,7 @@ final class AudioEngine {
         }
 
         // Include pending PIDs in cleanup exclusion to avoid premature state cleanup
-        let pidsToKeep = activePIDs.union(Set(pendingCleanup.keys))
+        let pidsToKeep = retainedPIDs.union(Set(pendingCleanup.keys))
         appliedPIDs = appliedPIDs.intersection(pidsToKeep)
         followsDefault = followsDefault.intersection(pidsToKeep)
         volumeState.cleanup(keeping: pidsToKeep)

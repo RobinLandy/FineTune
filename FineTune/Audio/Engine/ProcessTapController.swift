@@ -365,7 +365,7 @@ final class ProcessTapController: ProcessTapControlling {
     }
 
     /// Builds aggregate device description for synchronized multi-device output.
-    /// First device is clock source (no drift compensation), others sync to it via drift compensation.
+    /// Reuse the timing configuration of a selected Multi-Output Device.
     private func buildAggregateDescription(outputUIDs: [String], tapUUID: UUID, name: String) -> [String: Any] {
         precondition(!outputUIDs.isEmpty, "Must have at least one output device")
 
@@ -385,15 +385,22 @@ final class ProcessTapController: ProcessTapControlling {
             logger.info("Flattened output \(outputUIDs, privacy: .public) → sub-devices \(plan.subDeviceUIDs, privacy: .public) (stacked=\(plan.isStacked))")
         }
 
-        // Build sub-device list - first device is clock source
+        let groupTiming = outputUIDs.count == 1
+            ? audioDeviceID(for: outputUIDs[0])?.aggregateComposition().flatMap(MultiOutputTiming.init(composition:))
+            : nil
+        let mainUID = groupTiming?.mainUID.flatMap { plan.subDeviceUIDs.contains($0) ? $0 : nil } ?? plan.clockDeviceUID
+        let clockUID = groupTiming?.clockUID.flatMap { plan.subDeviceUIDs.contains($0) ? $0 : nil } ?? mainUID
+
         var subDevices: [[String: Any]] = []
-        for (index, deviceUID) in plan.subDeviceUIDs.enumerated() {
-            subDevices.append([
+        for deviceUID in plan.subDeviceUIDs {
+            var subDevice: [String: Any] = [
                 kAudioSubDeviceUIDKey: deviceUID,
-                // First device (index 0) is clock source - no drift compensation needed
-                // All other devices have drift compensation enabled to sync to clock
-                kAudioSubDeviceDriftCompensationKey: index > 0
-            ])
+                kAudioSubDeviceDriftCompensationKey: deviceUID != clockUID
+            ]
+            if let groupTiming {
+                subDevice.merge(groupTiming.outputProperties(for: deviceUID)) { _, configured in configured }
+            }
+            subDevices.append(subDevice)
         }
 
         // Sub-tap drift comp must be OFF when the tap source and output share a clock domain:
@@ -401,14 +408,14 @@ final class ProcessTapController: ProcessTapControlling {
         // delete a sample on the ~50ppm BT-vs-crystal offset every ~0.7s, the rhythmic call crackle)
         // and virtual sources (burst delivery looks like drift). ON for wired/USB where the crystal
         // domains genuinely differ. Defaults OFF on an unresolvable device (less wrong on unknown BT).
-        let isPrimaryBTOutput = audioDeviceID(for: plan.clockDeviceUID)?.isBluetoothDevice() ?? true
+        let isPrimaryBTOutput = audioDeviceID(for: clockUID)?.isBluetoothDevice() ?? true
         let tapDriftCompensation = !isTapSourceVirtual() && !isPrimaryBTOutput
 
         return [
             kAudioAggregateDeviceNameKey: name,
             kAudioAggregateDeviceUIDKey: UUID().uuidString,
-            kAudioAggregateDeviceMainSubDeviceKey: plan.clockDeviceUID,
-            kAudioAggregateDeviceClockDeviceKey: plan.clockDeviceUID,
+            kAudioAggregateDeviceMainSubDeviceKey: mainUID,
+            kAudioAggregateDeviceClockDeviceKey: clockUID,
             kAudioAggregateDeviceIsPrivateKey: true,
             // Stacked mirrors the same audio to every sub-device (needed for multi-device output);
             // a single flattened aggregate stays non-stacked so all its channels stay addressable.

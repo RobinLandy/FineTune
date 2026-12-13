@@ -1,4 +1,5 @@
 // FineTune/Views/Sheets/DeviceDetailSheet.swift
+import AudioToolbox
 import SwiftUI
 import os
 
@@ -9,6 +10,7 @@ struct DeviceDetailSheet: View {
     let autoDetectedTier: VolumeControlTier
     let currentOverride: VolumeControlTier?
     let onOverrideChange: (VolumeControlTier?) -> Void
+    let onApplyOutputDelays: (([String: Double], Double) -> Bool)?
     let onDismiss: () -> Void
 
     @State private var viewModel: DeviceInspectorViewModel
@@ -21,6 +23,7 @@ struct DeviceDetailSheet: View {
         autoDetectedTier: VolumeControlTier,
         currentOverride: VolumeControlTier?,
         onOverrideChange: @escaping (VolumeControlTier?) -> Void,
+        onApplyOutputDelays: (([String: Double], Double) -> Bool)? = nil,
         onDismiss: @escaping () -> Void
     ) {
         self.device = device
@@ -28,6 +31,7 @@ struct DeviceDetailSheet: View {
         self.autoDetectedTier = autoDetectedTier
         self.currentOverride = currentOverride
         self.onOverrideChange = onOverrideChange
+        self.onApplyOutputDelays = onApplyOutputDelays
         self.onDismiss = onDismiss
         self._viewModel = State(
             initialValue: DeviceInspectorViewModel(
@@ -63,6 +67,10 @@ struct DeviceDetailSheet: View {
                 separator
                 softwareToggle
                 calloutText
+            }
+
+            if let onApplyOutputDelays, device.id.isAggregateDevice() {
+                MultiOutputDelayControls(device: device, onApply: onApplyOutputDelays)
             }
         }
         .padding(.horizontal, 12)
@@ -186,5 +194,76 @@ struct DeviceDetailSheet: View {
     /// Hidden when auto-tier is already `.software` — no alternative backend to switch to.
     static func shouldShowToggle(autoTier: VolumeControlTier) -> Bool {
         autoTier != .software
+    }
+}
+
+private struct MultiOutputDelayControls: View {
+    let device: AudioDevice
+    let onApply: ([String: Double], Double) -> Bool
+
+    @State private var timing: MultiOutputTiming?
+    @State private var sampleRate: Double = 0
+    @State private var edits: [String: Double] = [:]
+    @State private var applyFailed = false
+
+    var body: some View {
+        if let timing {
+            Divider()
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Speaker Synchronization").font(.subheadline.weight(.semibold))
+                Text("Add delay to the speaker you hear first. Applying may briefly interrupt audio.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                ForEach(timing.members) { member in
+                    let current = member.delayFrames * 1_000 / sampleRate
+                    let delay = Binding(
+                        get: { edits[member.id] ?? current },
+                        set: { edits[member.id] = $0 }
+                    )
+                    Stepper(value: delay, in: min(0, current)...max(200, current), step: 1) {
+                        LabeledContent(member.name) {
+                            Text("\(delay.wrappedValue, format: .number.precision(.fractionLength(0...1))) ms")
+                                .monospacedDigit()
+                        }
+                    }
+                }
+                HStack {
+                    Button("Reset Delays") {
+                        edits = Dictionary(uniqueKeysWithValues: timing.members.map { ($0.id, 0.0) })
+                    }
+                    Spacer()
+                    Button("Apply") {
+                        let frames = edits.mapValues { ($0 * sampleRate / 1_000).rounded() }
+                        applyFailed = !onApply(frames, sampleRate)
+                        if !applyFailed {
+                            edits = [:]
+                            load()
+                        }
+                    }
+                    .disabled(edits.isEmpty)
+                }
+                if applyFailed {
+                    Text("Couldn’t apply the delays. Reopen the group details and try again.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        } else {
+            Color.clear.frame(height: 0).task { load() }
+        }
+    }
+
+    private func load() {
+        guard let rate = try? device.id.readNominalSampleRate(), rate.isFinite, rate > 0,
+              let composition = device.id.aggregateComposition() else { return }
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioAggregateDevicePropertyComposition,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var writable = DarwinBoolean(false)
+        guard AudioObjectIsPropertySettable(device.id, &address, &writable) == noErr, writable.boolValue else { return }
+        sampleRate = rate
+        timing = MultiOutputTiming(composition: composition)
     }
 }

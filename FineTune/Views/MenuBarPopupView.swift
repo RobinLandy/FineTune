@@ -755,6 +755,9 @@ struct MenuBarPopupView: View {
                             audioEngine.settingsManager.setDeviceVolumeTierOverride(for: device.uid, to: newTier)
                             deviceVolumeMonitor.applyTierOverrideChange(for: device.id)
                         },
+                        onApplyOutputDelays: { frames, sampleRate in
+                            audioEngine.setMultiOutputDelays(for: device, framesByUID: frames, sampleRate: sampleRate)
+                        },
                         onDismiss: {}
                     )
                 }

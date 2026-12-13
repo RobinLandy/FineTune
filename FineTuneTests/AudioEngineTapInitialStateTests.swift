@@ -119,6 +119,8 @@ final class RecordingProcessTapController: ProcessTapControlling {
 @MainActor
 final class StubProcessMonitor: AudioProcessMonitoring {
     var activeApps: [AudioApp] = []
+    var registeredAppsOverride: [AudioApp]?
+    var registeredAudioApps: [AudioApp] { registeredAppsOverride ?? activeApps }
     var onAppsChanged: (([AudioApp]) -> Void)?
     func start() {}
     func stop() {}
@@ -222,7 +224,7 @@ private final class TapBox {
 @MainActor
 struct AudioEngineTapInitialStateTests {
 
-    @Test("Existing taps receive new audio clients without dropping their volume state")
+    @Test("Existing taps receive registered audio clients before playback without dropping their volume state")
     func newAudioClientsUpdateExistingTap() throws {
         let fix = makeFixture()
         fix.deviceVolume.setDefaultDevice(fix.device.id)
@@ -232,8 +234,9 @@ struct AudioEngineTapInitialStateTests {
         let tap = try #require(fix.lastTap())
         let updated = AudioApp(id: fix.app.id, processObjectIDs: [41, 42], name: fix.app.name,
                                icon: fix.app.icon, bundleID: fix.app.bundleID)
-        fix.processMonitor.activeApps = [updated]
-        fix.processMonitor.onAppsChanged?([updated])
+        fix.processMonitor.activeApps = []
+        fix.processMonitor.registeredAppsOverride = [updated]
+        fix.processMonitor.onAppsChanged?([])
         #expect(fix.lastTap() === tap)
         #expect(tap.includedProcessIDs == [41, 42])
         #expect(tap.masterGain == 0.36)
