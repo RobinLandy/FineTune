@@ -72,7 +72,7 @@ struct ShortcutsTab: View {
             if settings.appSettings.mediaKeyControlEnabled && accessibility.isTrustedCached && mediaKeyStatus.isOffline {
                 SettingsRowDivider()
                 MediaKeyOfflineCard {
-                    mediaKeyMonitor.reconcile()
+                    mediaKeyMonitor.retry()
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)

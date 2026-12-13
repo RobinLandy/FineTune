@@ -180,7 +180,7 @@ struct FineTuneApp: App {
         launchIconImage = coordinator.baselineState(fallbackVolume: 1.0).image.nsImage()
             ?? MenuBarIconImage.systemSymbol("speaker.wave.2").nsImage()!
 
-        // Start Accessibility polling immediately so `isTrustedCached` is live
+        // Observe Accessibility changes immediately so `isTrustedCached` is live
         // before the user first opens Settings. The trust-flip callback wires
         // the monitor to reconcile its tap state whenever trust changes — this
         // is the single source of truth for retroactive start/stop (a `.onChange`

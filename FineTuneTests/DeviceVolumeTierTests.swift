@@ -237,16 +237,15 @@ final class MockDeviceVolumeProviding: DeviceVolumeProviding {
 @MainActor
 final class MockAccessibilityTrustProviding: AccessibilityTrustProviding {
     var isTrustedValue: Bool
-    private(set) var refreshCallCount: Int = 0
+    private(set) var checkCount = 0
 
     init(isTrusted: Bool = true) {
         self.isTrustedValue = isTrusted
     }
 
-    var isTrusted: Bool { isTrustedValue }
-
-    func refresh() {
-        refreshCallCount += 1
+    func checkTrust() -> Bool {
+        checkCount += 1
+        return isTrustedValue
     }
 }
 

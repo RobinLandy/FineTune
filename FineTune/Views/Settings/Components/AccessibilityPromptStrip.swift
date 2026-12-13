@@ -38,6 +38,9 @@ struct AccessibilityPromptStrip: View {
             if showingGrantedFlourish {
                 grantedPill
             } else {
+                Button("Recheck") { accessibility.refresh() }
+                    .controlSize(.small)
+                    .accessibilityHint("Checks whether macOS now allows FineTune to use the volume keys.")
                 Button(action: { accessibility.requestAccess() }) {
                     HStack(spacing: 3) {
                         Text("Grant")
@@ -85,7 +88,7 @@ struct AccessibilityPromptStrip: View {
     private var message: String {
         showingGrantedFlourish
             ? "Access granted — volume keys now control FineTune."
-            : "macOS hasn’t granted this copy of FineTune access to the volume keys. If it already appears enabled, remove the entry and add the copy in Applications again."
+            : "macOS isn’t allowing FineTune to use the volume keys. If Accessibility is already enabled, choose Recheck."
     }
 
     private func triggerGrantedFlourish() {
