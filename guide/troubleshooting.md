@@ -73,17 +73,18 @@ FineTune's input device monitoring requires separate microphone permission.
 
 ## Media keys don't control FineTune
 
-Media keys (F10 / F11 / F12) are opt-in and require the **Accessibility** permission so FineTune can observe the keystrokes.
+1. Open **FineTune Settings → Shortcuts** and enable **Media Keys Control**.
+2. If FineTune reports missing access, check **System Settings → Privacy & Security → Accessibility** for the installed copy of FineTune. Use **Recheck** if access is already enabled.
+3. Pause playback and press volume down once. If your build shows **Volume commands received**, check whether the count increases. Use **Retry** if the listener is offline, or **Restart Listener** if available.
 
-1. Open **System Settings** → **Privacy & Security** → **Accessibility**
-2. Enable FineTune in the list. If it's already on, toggle it off and back on to clear a rare permission-bootstrap race.
-3. Open FineTune Settings → **Media Keys & HUD**, turn on **Control volume with media keys**, and pick a HUD style (Tahoe or Classic) or disable the HUD
+If the counter stays at zero, check whether another utility remaps volume or mute. A keyboard knob can send the same commands as the volume keys. An active FineTune listener cannot receive a volume command that another utility has already converted to a function key.
 
-If the keys still don't work right after launch, a WindowServer handoff can briefly swallow the first keypress. Try once more; subsequent presses are reliable.
+For example, [BetterDisplay can capture volume keys by default](https://github.com/waydabber/BetterDisplay/releases/tag/v5.3.3). A multi-output device may have no matching display, so BetterDisplay can take the keys without adjusting any speaker. To let FineTune handle volume and mute, open **BetterDisplay Settings → Keyboard** and turn off **Listen to native audio keys**. You can leave **Brightness control using native brightness keys** on.
 
 ## Volume HUD not appearing
 
-- Check Settings → **Media Keys & HUD**. The HUD is off by default and has to be enabled separately from the media-key toggle.
+- FineTune hides the separate volume indicator while the popup is open. Watch the master or output slider in the popup, then close it and test again.
+- Choose **FineTune Settings → Shortcuts → HUD Style** to change the indicator.
 - Switch HUD styles if one isn't rendering. Tahoe uses macOS 26's system HUD look; Classic matches the older translucent rounded-rect style.
 
 ## EQ not applying / sounds the same
