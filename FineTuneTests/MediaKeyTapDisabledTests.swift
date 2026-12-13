@@ -142,10 +142,12 @@ struct MediaKeyTapDisabledTests {
     func retryReplacesDisabledTap() throws {
         let (monitor, status, _, factory) = makeMonitor()
         let original = try #require(factory.installed.first)
+        status.receivedCommands = 7
         original.enabled = false
         status.isOffline = true
         monitor.retry()
 
+        #expect(status.receivedCommands == 0)
         #expect(original.removed)
         #expect(factory.installed.count == 2)
         #expect(factory.installed.last?.enabled == true)

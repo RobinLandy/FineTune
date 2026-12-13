@@ -79,6 +79,17 @@ struct ShortcutsTab: View {
             }
 
             if settings.appSettings.mediaKeyControlEnabled && accessibility.isTrustedCached {
+                if !mediaKeyStatus.isOffline {
+                    SettingsRowDivider()
+                    SettingsRow(
+                        "Volume commands received: \(mediaKeyStatus.receivedCommands)",
+                        description: "Press a volume key or turn the knob. If the count stays the same, restart the listener."
+                    ) {
+                        Button("Restart Listener") { mediaKeyMonitor.retry() }
+                            .controlSize(.small)
+                            .accessibilityHint("Reconnects the volume keys and resets the count without restarting FineTune.")
+                    }
+                }
                 SettingsRowDivider()
                 SettingsRow(
                     "HUD Style",

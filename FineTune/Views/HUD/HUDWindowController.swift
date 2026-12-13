@@ -69,12 +69,13 @@ final class HUDWindowController: MediaKeyHUDPresenting {
 
     // MARK: - Public API
 
-    /// Displays the HUD. Skipped when the foreground app is fullscreen or the popup is visible.
+    /// Master commands replace the system HUD, so provide feedback even in
+    /// full screen. Keep the existing full-screen policy for device volume.
     func show(sliderFraction: Double, mute: Bool, deviceName: String) {
         showCallCount += 1
         showDidUpdatePanel = false
 
-        guard !isForegroundAppFullscreen() else {
+        guard settingsManager.appSettings.masterVolumeEnabled || !isForegroundAppFullscreen() else {
             logger.debug("Skipping HUD show: foreground app is fullscreen")
             return
         }
@@ -386,7 +387,7 @@ final class HUDWindowController: MediaKeyHUDPresenting {
 
     // MARK: - Fullscreen guard
 
-    private func isForegroundAppFullscreen() -> Bool {
+    var isForegroundAppFullscreen: () -> Bool = {
         guard let frontmostApp = NSWorkspace.shared.frontmostApplication else { return false }
         let pid = frontmostApp.processIdentifier
         let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]

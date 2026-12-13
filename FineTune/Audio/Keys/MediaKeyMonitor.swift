@@ -155,6 +155,7 @@ final class MediaKeyMonitor {
 
         tapGeneration &+= 1
         self.tap = newTap
+        mediaKeyStatus.receivedCommands = 0
         newTap.setEnabled(true)
         self.mediaKeyStatus.isOffline = false
         logger.info("Media key tap installed")
@@ -453,7 +454,7 @@ final class MediaKeyMonitor {
     }
 
     /// Returns `true` if the caller should swallow the event.
-    fileprivate func processSystemDefined(_ cgEvent: CGEvent) -> Bool {
+    func processSystemDefined(_ cgEvent: CGEvent) -> Bool {
         // Pass through if disabled mid-race; never silently eat another app's media keys.
         guard settingsManager.appSettings.mediaKeyControlEnabled else { return false }
         guard let nsEvent = NSEvent(cgEvent: cgEvent) else { return false }
@@ -462,10 +463,12 @@ final class MediaKeyMonitor {
         let data1 = nsEvent.data1
         guard IOKitMediaKeyDecoder.isVolumeKey(data1: data1) else { return false }
         if let mediaEvent = decoder.decode(data1: data1) {
+            let generation = tapGeneration
             let shiftHeld = cgEvent.flags.contains(.maskShift)
             let optionHeld = cgEvent.flags.contains(.maskAlternate)
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.settingsManager.appSettings.mediaKeyControlEnabled else { return }
+                guard let self, self.tapGeneration == generation, self.shouldMonitor else { return }
+                self.mediaKeyStatus.receivedCommands &+= 1
                 self.hudController.swallowObserved()
                 self.handle(mediaEvent, shiftHeld: shiftHeld, optionHeld: optionHeld)
             }

@@ -95,6 +95,45 @@ struct OptionalMasterVolumeTests {
         #expect(reloaded.preferredInputDeviceUID == fixture.dji.uid)
     }
 
+    @Test("Plain and Option-Shift volume commands each change master once with the popup open",
+          arguments: [false, true])
+    func masterVolumeSystemEvent(modified: Bool) async throws {
+        let fixture = MasterVolumeFixture()
+        let engine = fixture.engine
+        fixture.settings.appSettings.mediaKeyControlEnabled = true
+        fixture.settings.appSettings.volumeHotkeyStep = .fine
+        engine.setMasterVolumeEnabled(true)
+        engine.setMasterVolume(0.25)
+        engine.setVolume(for: fixture.app, to: 0.7)
+        engine.setDevice(for: fixture.app, deviceUID: nil)
+        let tap = try #require(fixture.tap)
+        let appGain = tap.volume
+        let status = MediaKeyStatus()
+        let monitor = fixture.makeMediaKeyMonitor(status: status)
+        // In-memory only. Never post the events to the system or install a real tap.
+        for flags in [0x0A00, 0x0B00] {
+            let event = try #require(NSEvent.otherEvent(
+                with: .systemDefined, location: .zero,
+                modifierFlags: modified ? [.option, .shift] : [],
+                timestamp: 0, windowNumber: 0, context: nil,
+                subtype: 8, data1: (1 << 16) | flags, data2: -1
+            )?.cgEvent)
+            #expect(event.flags.contains(.maskAlternate) == modified)
+            #expect(event.flags.contains(.maskShift) == modified)
+            #expect(monitor.processSystemDefined(event))
+        }
+        // The callback defers volume work to the main queue.
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        #expect(engine.masterVolume == VolumeMapping.sliderToGain(0.5 - 1.0 / 32))
+        #expect(status.receivedCommands == 1)
+        #expect(tap.masterGain == engine.masterVolume)
+        #expect(tap.volume == appGain)
+        #expect(fixture.volume.setVolumeCalls.isEmpty)
+        #expect(fixture.volume.setMuteCalls.isEmpty)
+    }
+
     @Test("In default mode both media keys and the HUD still control the device")
     func disabledMediaKeysAndHUD() {
         let fixture = MasterVolumeFixture()
@@ -474,13 +513,12 @@ private final class MasterVolumeFixture {
         devices.onInputDeviceDisconnected?(device.uid, device.name)
     }
 
-    func makeMediaKeyMonitor() -> MediaKeyMonitor {
-        let status = MediaKeyStatus()
+    func makeMediaKeyMonitor(status: MediaKeyStatus = MediaKeyStatus()) -> MediaKeyMonitor {
         let popup = PopupVisibilityService()
         popup.isVisible = true
         let hud = HUDWindowController(settingsManager: settings, mediaKeyStatus: status, popupVisibility: popup)
         return MediaKeyMonitor(
-            decoder: StubMediaKeyDecoder(), audioEngine: engine, settingsManager: settings,
+            decoder: IOKitMediaKeyDecoder(), audioEngine: engine, settingsManager: settings,
             accessibility: MockAccessibilityTrustProviding(isTrusted: true),
             hudController: hud, popupVisibility: popup, mediaKeyStatus: status
         )

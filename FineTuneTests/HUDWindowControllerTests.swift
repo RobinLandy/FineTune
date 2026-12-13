@@ -126,17 +126,32 @@ struct HUDWindowControllerPositionTests {
 @MainActor
 struct HUDWindowControllerTimerTests {
 
-    private func makeController(popupVisible: Bool = false) -> HUDWindowController {
+    private func makeController(popupVisible: Bool = false, masterEnabled: Bool = false) -> HUDWindowController {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString)
         let settings = SettingsManager(directory: tempDir)
+        settings.appSettings.masterVolumeEnabled = masterEnabled
         let status = MediaKeyStatus()
         let popup = PopupVisibilityService()
         popup.isVisible = popupVisible
         let hud = HUDWindowController(settingsManager: settings, mediaKeyStatus: status, popupVisibility: popup)
         // Stub out frame to avoid real NSScreen in tests.
         hud.frameProvider = { NSRect(x: 0, y: 23, width: 1440, height: 877) }
+        hud.isForegroundAppFullscreen = { false }
         return hud
+    }
+
+    @Test("Full screen still shows master feedback when the popup is closed")
+    func fullscreenMasterFeedback() {
+        for master in [false, true] {
+            for popup in [false, true] {
+                let hud = makeController(popupVisible: popup, masterEnabled: master)
+                hud.isForegroundAppFullscreen = { true }
+                hud.show(sliderFraction: 0.2, mute: false, deviceName: "Test")
+                #expect(hud.showDidUpdatePanel == (master && !popup))
+                hud.shutdown()
+            }
+        }
     }
 
     @Test("showCallCount increments on each show()")
